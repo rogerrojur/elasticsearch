@@ -67,6 +67,7 @@ import org.elasticsearch.search.suggest.Suggest;
 import org.elasticsearch.search.suggest.completion.CompletionSuggestion;
 import org.elasticsearch.search.suggest.phrase.PhraseSuggestion;
 import org.elasticsearch.search.suggest.term.TermSuggestion;
+import org.elasticsearch.tasks.TaskCancelledException;
 import org.elasticsearch.tasks.TaskId;
 import org.elasticsearch.test.ESTestCase;
 import org.elasticsearch.test.TestEsExecutors;
@@ -89,6 +90,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 import static java.util.Collections.emptyList;
 import static java.util.Collections.emptyMap;
@@ -287,6 +289,7 @@ public class SearchPhaseControllerTests extends ESTestCase {
                     0,
                     true,
                     null,
+                    null,
                     null
                 );
                 List<SearchShardTarget> shards = queryResults.asList()
@@ -402,6 +405,7 @@ public class SearchPhaseControllerTests extends ESTestCase {
                             return topResults;
                         }
                     },
+                    null,
                     null
                 );
                 List<SearchShardTarget> shards = queryResults.asList()
@@ -927,6 +931,119 @@ public class SearchPhaseControllerTests extends ESTestCase {
         } else {
             assertThat(reductions.size(), greaterThanOrEqualTo(1));
             assertEquals(searchRequest.isFinalReduce(), reductions.get(reductions.size() - 1));
+        }
+    }
+
+    public void testScoreDocReducerPreservesPagingAndHitStats() throws Exception {
+        for (int trackHits : List.of(SearchContext.TRACK_TOTAL_HITS_ACCURATE, 10_000, SearchContext.TRACK_TOTAL_HITS_DISABLED)) {
+            List<Boolean> phases = new ArrayList<>();
+            ScoreDocReducer reducer = (inputs, topN, finalReduce) -> {
+                phases.add(finalReduce);
+                return selectScoreDocs(inputs, topN, finalReduce);
+            };
+            var reduced = reduceScoreDocs(reducer, trackHits, false, ESTestCase::fail);
+            assertEquals(List.of(false, true), phases);
+            if (trackHits == SearchContext.TRACK_TOTAL_HITS_DISABLED) {
+                assertNull(reduced.totalHits());
+            } else if (trackHits == SearchContext.TRACK_TOTAL_HITS_ACCURATE) {
+                assertEquals(new TotalHits(3_000_000_000L, Relation.EQUAL_TO), reduced.totalHits());
+            } else {
+                assertEquals(new TotalHits(trackHits, Relation.GREATER_THAN_OR_EQUAL_TO), reduced.totalHits());
+            }
+            assertEquals(9f, reduced.maxScore(), 0f);
+            assertEquals(7L, reduced.fetchHits());
+            ScoreDoc[] page = reduced.sortedTopDocs().scoreDocs();
+            assertArrayEquals(new int[] { 1, 3, 5 }, Arrays.stream(page).mapToInt(doc -> doc.shardIndex).toArray());
+            assertArrayEquals(new int[] { 8, 4, 1 }, Arrays.stream(page).mapToInt(doc -> doc.doc).toArray());
+            for (ScoreDoc doc : page) {
+                assertEquals(7f, doc.score, 0f);
+            }
+        }
+    }
+
+    public void testScoreDocReducerCancellationBeforeFinalReduce() {
+        ScoreDocReducer reducer = (inputs, topN, finalReduce) -> {
+            assertFalse(finalReduce);
+            return selectScoreDocs(inputs, topN, finalReduce);
+        };
+        expectThrows(TaskCancelledException.class, () -> reduceScoreDocs(reducer, 10_000, true, ESTestCase::fail));
+    }
+
+    public void testScoreDocReducerFailure() {
+        for (boolean failFinal : List.of(true, false)) {
+            var failure = new IllegalStateException("reduction failed");
+            AtomicReference<Exception> partialFailure = new AtomicReference<>();
+            ScoreDocReducer reducer = (inputs, topN, finalReduce) -> {
+                if (finalReduce == failFinal) {
+                    throw failure;
+                }
+                return selectScoreDocs(inputs, topN, finalReduce);
+            };
+            var thrown = expectThrows(IllegalStateException.class, () -> reduceScoreDocs(reducer, 10_000, false, partialFailure::set));
+            assertSame(failure, thrown);
+            assertSame(failFinal ? null : failure, partialFailure.get());
+        }
+    }
+
+    private static int[] selectScoreDocs(List<ScoreDocReducer.Input> inputs, int topN, boolean finalReduce) {
+        assertEquals(4, topN);
+        assertEquals(2, inputs.size());
+        // The partial inputs are shards 1 and 5. The final inputs are their merged prefix and shard 3.
+        assertEquals(finalReduce ? 4 : 2, inputs.getFirst().size());
+        assertEquals(finalReduce ? 3 : 5, inputs.getLast().shardIndex(0));
+        assertEquals(finalReduce ? 4 : 0, inputs.getLast().doc(0));
+        assertEquals(finalReduce ? 7f : 9f, inputs.getLast().score(0), 0f);
+        return finalReduce ? new int[] { 0, 0, 1, 0 } : new int[] { 1, 0, 1, 0 };
+    }
+
+    private static SearchPhaseController.ReducedQueryPhase reduceScoreDocs(
+        ScoreDocReducer reducer,
+        int trackHits,
+        boolean cancelBeforeFinal,
+        Consumer<Exception> onPartialFailure
+    ) throws Exception {
+        var controller = new SearchPhaseController((cancelled, aggs) -> null, request -> reducer);
+        var source = new SearchSourceBuilder().from(1).size(3).trackTotalHitsUpTo(trackHits);
+        var request = new SearchRequest().source(source);
+        request.setBatchedReduceSize(2);
+        AtomicBoolean cancelled = new AtomicBoolean();
+        try (
+            var consumer = controller.newSearchPhaseResults(
+                EsExecutors.DIRECT_EXECUTOR_SERVICE,
+                NoopCircuitBreaker.INSTANCE,
+                cancelled::get,
+                SearchProgressListener.NOOP,
+                request,
+                6,
+                onPartialFailure,
+                false
+            )
+        ) {
+            // The last shard's tied hit sorts between two hits from the partial reduction.
+            record ShardHits(int slot, ScoreDoc... docs) {}
+            var shards = List.of(
+                new ShardHits(5, new ScoreDoc(0, 9), new ScoreDoc(1, 7), new ScoreDoc(6, 3)),
+                new ShardHits(1, new ScoreDoc(8, 7), new ScoreDoc(9, 6)),
+                new ShardHits(3, new ScoreDoc(4, 7), new ScoreDoc(5, 4))
+            );
+            var hits = trackHits == SearchContext.TRACK_TOTAL_HITS_ACCURATE
+                ? new TotalHits(1_000_000_000L, Relation.EQUAL_TO)
+                : new TotalHits(Math.max(0, trackHits), Relation.GREATER_THAN_OR_EQUAL_TO);
+            for (var shard : shards) {
+                var target = new SearchShardTarget("node", new ShardId("a", "b", shard.slot()), null);
+                var result = new QuerySearchResult(new ShardSearchContextId("", shard.slot()), target, null);
+                try {
+                    result.topDocs(new TopDocsAndMaxScore(new TopDocs(hits, shard.docs()), shard.docs()[0].score), new DocValueFormat[0]);
+                    result.setShardIndex(shard.slot());
+                    result.from(source.from());
+                    result.size(source.size());
+                    consumer.consumeResult(result, () -> {});
+                } finally {
+                    result.decRef();
+                }
+            }
+            cancelled.set(cancelBeforeFinal);
+            return consumer.reduce();
         }
     }
 
@@ -1501,6 +1618,7 @@ public class SearchPhaseControllerTests extends ESTestCase {
                 0,
                 false,
                 null,
+                null,
                 null
             );
             ScoreDoc[] scoreDocs = reducedQueryPhase.sortedTopDocs().scoreDocs();
@@ -1587,6 +1705,7 @@ public class SearchPhaseControllerTests extends ESTestCase {
                     topDocsStats,
                     0,
                     false,
+                    null,
                     null,
                     null
                 );
@@ -1709,6 +1828,7 @@ public class SearchPhaseControllerTests extends ESTestCase {
                 topDocsStats,
                 0,
                 false,
+                null,
                 null,
                 null
             );

@@ -9,6 +9,7 @@
 
 package org.elasticsearch.search;
 
+import org.elasticsearch.action.search.ScoreDocReducer;
 import org.elasticsearch.common.CheckedBiConsumer;
 import org.elasticsearch.common.NamedRegistry;
 import org.elasticsearch.common.geo.GeoBoundingBox;
@@ -272,6 +273,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.function.Consumer;
 import java.util.function.Function;
 
@@ -331,6 +333,7 @@ public class SearchModule {
     private final List<NamedXContentRegistry.Entry> namedXContents = new ArrayList<>();
     private final ValuesSourceRegistry valuesSourceRegistry;
     private final CheckedBiConsumer<ShardSearchRequest, StreamOutput, IOException> requestCacheKeyDifferentiator;
+    private final ScoreDocReducer.Factory scoreDocReducerFactory;
 
     /**
      * Constructs a new SearchModule object
@@ -369,6 +372,9 @@ public class SearchModule {
         registerSearchExts(plugins);
         registerIntervalsSourceProviders();
         requestCacheKeyDifferentiator = registerRequestCacheKeyDifferentiator(plugins);
+        scoreDocReducerFactory = plugins.stream().map(SearchPlugin::getScoreDocReducerFactory).filter(Objects::nonNull).reduce((a, b) -> {
+            throw new IllegalArgumentException("Cannot have more than one plugin providing a score doc reducer factory");
+        }).orElse(null);
         namedWriteables.addAll(SortValue.namedWriteables());
         registerGenericNamedWriteable(new SearchPlugin.GenericNamedWriteableSpec("GeoBoundingBox", GeoBoundingBox::new));
     }
@@ -388,6 +394,11 @@ public class SearchModule {
     @Nullable
     public CheckedBiConsumer<ShardSearchRequest, StreamOutput, IOException> getRequestCacheKeyDifferentiator() {
         return requestCacheKeyDifferentiator;
+    }
+
+    @Nullable
+    public ScoreDocReducer.Factory getScoreDocReducerFactory() {
+        return scoreDocReducerFactory;
     }
 
     /**

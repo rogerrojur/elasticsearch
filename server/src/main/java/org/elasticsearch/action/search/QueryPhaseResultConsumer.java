@@ -88,6 +88,7 @@ public class QueryPhaseResultConsumer extends ArraySearchPhaseResults<SearchPhas
     private final AggregationReduceContext.Builder aggReduceContextBuilder;
     private final QueryPhaseRankCoordinatorContext queryPhaseRankCoordinatorContext;
 
+    private final ScoreDocReduction scoreDocReduction;
     private final int topNSize;
     private final boolean hasTopDocs;
     private final boolean hasAggs;
@@ -135,7 +136,22 @@ public class QueryPhaseResultConsumer extends ArraySearchPhaseResults<SearchPhas
         int expectedResultSize,
         Consumer<Exception> onPartialMergeFailure
     ) {
+        this(request, executor, circuitBreaker, controller, isCanceled, progressListener, expectedResultSize, onPartialMergeFailure, null);
+    }
+
+    QueryPhaseResultConsumer(
+        SearchRequest request,
+        Executor executor,
+        CircuitBreaker circuitBreaker,
+        SearchPhaseController controller,
+        Supplier<Boolean> isCanceled,
+        SearchProgressListener progressListener,
+        int expectedResultSize,
+        Consumer<Exception> onPartialMergeFailure,
+        @Nullable ScoreDocReduction scoreDocReduction
+    ) {
         super(expectedResultSize);
+        this.scoreDocReduction = scoreDocReduction;
         this.executor = executor;
         this.circuitBreaker = circuitBreaker;
         this.progressListener = progressListener;
@@ -155,6 +171,10 @@ public class QueryPhaseResultConsumer extends ArraySearchPhaseResults<SearchPhas
         this.aggReduceContextBuilder = hasAggs ? controller.getReduceContext(isCanceled, source.aggregations()) : null;
         batchReduceSize = (hasAggs || hasTopDocs) ? Math.min(request.getBatchedReduceSize(), expectedResultSize) : expectedResultSize;
         topDocsStats = new TopDocsStats(request.resolveTrackTotalHitsUpTo());
+    }
+
+    boolean hasScoreDocReducer() {
+        return scoreDocReduction != null;
     }
 
     /**
@@ -413,7 +433,8 @@ public class QueryPhaseResultConsumer extends ArraySearchPhaseResults<SearchPhas
                 numReducePhases,
                 false,
                 queryPhaseRankCoordinatorContext,
-                topHitsToRelease
+                topHitsToRelease,
+                scoreDocReduction
             );
             buffer = null;
         } finally {
@@ -521,7 +542,15 @@ public class QueryPhaseResultConsumer extends ArraySearchPhaseResults<SearchPhas
                 }
             }
             // we have to merge here in the same way we collect on a shard
-            newTopDocs = topDocsList == null ? null : mergeTopDocs(topDocsList, topNSize, 0);
+            if (scoreDocReduction != null) {
+                TotalHits totalHits = topDocsStats.getTotalHits();
+                newTopDocs = new TopDocs(
+                    totalHits == null ? new TotalHits(0, TotalHits.Relation.GREATER_THAN_OR_EQUAL_TO) : totalHits,
+                    scoreDocReduction.reduce(topDocsList, 0, topNSize, false)
+                );
+            } else {
+                newTopDocs = topDocsList == null ? null : mergeTopDocs(topDocsList, topNSize, 0);
+            }
             final boolean hasLocalPartialAggs = lastMerge != null && lastMerge.reducedAggs != null;
             Iterator<DelayableWriteable<InternalAggregations>> localPartials = hasLocalPartialAggs
                 ? Iterators.single(lastMerge.reducedAggs)

@@ -166,7 +166,9 @@ public class SearchQueryThenFetchAsyncAction extends AbstractSearchAsyncAction<S
         this.trackTotalHitsUpTo = request.resolveTrackTotalHitsUpTo();
         this.progressListener = task.getProgressListener();
         this.client = client;
-        this.batchQueryPhase = batchQueryPhase;
+        // A coordinator reducer needs the candidates from each shard before any node-level reduction.
+        this.batchQueryPhase = batchQueryPhase
+            && (resultConsumer instanceof QueryPhaseResultConsumer consumer && consumer.hasScoreDocReducer()) == false;
         // don't build the SearchShard list (can be expensive) if the SearchProgressListener won't use it
         if (progressListener != SearchProgressListener.NOOP) {
             notifyListShards(progressListener, clusters, request, skippedByClusterAlias);

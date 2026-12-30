@@ -77,10 +77,20 @@ public final class SearchPhaseController {
         AggregatorFactories.Builder,
         AggregationReduceContext.Builder> requestToAggReduceContextBuilder;
 
+    private final ScoreDocReducer.Factory scoreDocReducerFactory;
+
     public SearchPhaseController(
         BiFunction<Supplier<Boolean>, AggregatorFactories.Builder, AggregationReduceContext.Builder> requestToAggReduceContextBuilder
     ) {
+        this(requestToAggReduceContextBuilder, null);
+    }
+
+    public SearchPhaseController(
+        BiFunction<Supplier<Boolean>, AggregatorFactories.Builder, AggregationReduceContext.Builder> requestToAggReduceContextBuilder,
+        @Nullable ScoreDocReducer.Factory scoreDocReducerFactory
+    ) {
         this.requestToAggReduceContextBuilder = requestToAggReduceContextBuilder;
+        this.scoreDocReducerFactory = scoreDocReducerFactory;
     }
 
     /**
@@ -391,7 +401,8 @@ public final class SearchPhaseController {
         int numReducePhases,
         boolean isScrollRequest,
         QueryPhaseRankCoordinatorContext queryPhaseRankCoordinatorContext,
-        @Nullable List<SearchHits> topHitsToRelease
+        @Nullable List<SearchHits> topHitsToRelease,
+        @Nullable ScoreDocReduction scoreDocReduction
     ) {
         assert numReducePhases >= 0 : "num reduce phases must be >= 0 but was: " + numReducePhases;
         numReducePhases++; // increment for this phase
@@ -480,7 +491,10 @@ public final class SearchPhaseController {
         }
         final Suggest reducedSuggest = groupedSuggestions.isEmpty() ? null : new Suggest(Suggest.reduce(groupedSuggestions));
         final SortedTopDocs sortedTopDocs;
-        if (queryPhaseRankCoordinatorContext == null) {
+        if (scoreDocReduction != null) {
+            assert isScrollRequest == false && queryPhaseRankCoordinatorContext == null && reducedSuggest == null;
+            sortedTopDocs = new SortedTopDocs(scoreDocReduction.reduce(bufferedTopDocs, from, size, true), false, null, null, null, 0);
+        } else if (queryPhaseRankCoordinatorContext == null) {
             sortedTopDocs = sortDocs(
                 isScrollRequest,
                 bufferedTopDocs,
@@ -685,6 +699,19 @@ public final class SearchPhaseController {
         int numShards,
         Consumer<Exception> onPartialMergeFailure
     ) {
+        return newSearchPhaseResults(executor, circuitBreaker, isCanceled, listener, request, numShards, onPartialMergeFailure, false);
+    }
+
+    SearchPhaseResults<SearchPhaseResult> newSearchPhaseResults(
+        Executor executor,
+        CircuitBreaker circuitBreaker,
+        Supplier<Boolean> isCanceled,
+        SearchProgressListener listener,
+        SearchRequest request,
+        int numShards,
+        Consumer<Exception> onPartialMergeFailure,
+        boolean hasRemoteClusters
+    ) {
         final int size = request.source() == null || request.source().size() == -1 ? SearchService.DEFAULT_SIZE : request.source().size();
         // Use CountOnlyQueryPhaseResultConsumer for requests without aggs, suggest, etc. things only wanting a total count and
         // returning no hits
@@ -706,7 +733,8 @@ public final class SearchPhaseController {
             isCanceled,
             listener,
             numShards,
-            onPartialMergeFailure
+            onPartialMergeFailure,
+            ScoreDocReduction.select(scoreDocReducerFactory, request, numShards, hasRemoteClusters, isCanceled)
         );
     }
 

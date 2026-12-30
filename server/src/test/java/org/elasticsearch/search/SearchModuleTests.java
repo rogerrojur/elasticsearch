@@ -9,6 +9,7 @@
 package org.elasticsearch.search;
 
 import org.elasticsearch.TransportVersion;
+import org.elasticsearch.action.search.ScoreDocReducer;
 import org.elasticsearch.common.CheckedBiConsumer;
 import org.elasticsearch.common.io.stream.GenericNamedWriteable;
 import org.elasticsearch.common.io.stream.StreamInput;
@@ -375,6 +376,20 @@ public class SearchModuleTests extends ESTestCase {
                 .collect(toList()),
             hasSize(1)
         );
+    }
+
+    public void testScoreDocReducerRegistration() {
+        ScoreDocReducer.Factory factory = request -> null;
+        SearchPlugin plugin = new SearchPlugin() {
+            @Override
+            public ScoreDocReducer.Factory getScoreDocReducerFactory() {
+                return factory;
+            }
+        };
+        assertNull(new SearchModule(Settings.EMPTY, List.of()).getScoreDocReducerFactory());
+        assertSame(factory, new SearchModule(Settings.EMPTY, List.of(plugin)).getScoreDocReducerFactory());
+        var error = expectThrows(IllegalArgumentException.class, () -> new SearchModule(Settings.EMPTY, List.of(plugin, plugin)));
+        assertThat(error.getMessage(), containsString("more than one plugin providing a score doc reducer factory"));
     }
 
     public void testRegisterNullRequestCacheKeyDifferentiator() {

@@ -2478,7 +2478,8 @@ public class TransportSearchAction extends HandledTransportAction<SearchRequest,
                 task.getProgressListener(),
                 searchRequest,
                 shardIterators.size(),
-                exc -> searchTransportService.cancelSearchTask(task, "failed to merge result [" + exc.getMessage() + "]")
+                exc -> searchTransportService.cancelSearchTask(task, "failed to merge result [" + exc.getMessage() + "]"),
+                clusters.hasRemoteClusters()
             );
             if (queryResultConsumer instanceof QueryPhaseResultConsumer consumer && coordinatorLoad != null) {
                 consumer.coordinatorLoad(coordinatorLoad);

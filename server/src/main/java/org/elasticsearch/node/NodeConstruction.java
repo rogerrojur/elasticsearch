@@ -1574,7 +1574,8 @@ class NodeConstruction {
             b.bind(SearchResponseMetrics.class).toInstance(searchResponseMetrics);
             b.bind(QueryMetrics.class).toInstance(queryMetrics);
             b.bind(SearchTransportService.class).toInstance(searchTransportService);
-            b.bind(SearchPhaseController.class).toInstance(new SearchPhaseController(searchService::aggReduceContextBuilder));
+            b.bind(SearchPhaseController.class)
+                .toInstance(new SearchPhaseController(searchService::aggReduceContextBuilder, searchModule.getScoreDocReducerFactory()));
             b.bind(Transport.class).toInstance(transport);
             b.bind(TransportService.class).toInstance(transportService);
             b.bind(NodeMetrics.class).toInstance(nodeMetrics);

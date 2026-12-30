@@ -10,6 +10,7 @@
 package org.elasticsearch.plugins;
 
 import org.apache.lucene.search.Query;
+import org.elasticsearch.action.search.ScoreDocReducer;
 import org.elasticsearch.common.CheckedBiConsumer;
 import org.elasticsearch.common.io.stream.GenericNamedWriteable;
 import org.elasticsearch.common.io.stream.NamedWriteable;
@@ -63,6 +64,15 @@ import static java.util.Collections.emptyMap;
  * Plugin for extending search time behavior.
  */
 public interface SearchPlugin {
+    /**
+     * Optional factory for coordinator-side reduction of plain score-sorted hits. At most one plugin may register a factory.
+     * Selecting a reducer disables data-node batching for that search so the reducer sees the original shard candidates.
+     */
+    @Nullable
+    default ScoreDocReducer.Factory getScoreDocReducerFactory() {
+        return null;
+    }
+
     /**
      * The new {@link ScoreFunction}s defined by this plugin.
      */
