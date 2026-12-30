@@ -44,4 +44,40 @@ public class NonNegativeScoresSimilarityTests extends ESTestCase {
         assertThat(e.getMessage(), Matchers.containsString("Similarities must not produce negative scores"));
     }
 
+    public void testBulkScoringChecksNegativeScoresInOrder() {
+        Similarity similarity = new Similarity() {
+            @Override
+            public SimScorer scorer(float boost, CollectionStatistics collectionStats, TermStatistics... termStats) {
+                return new SimScorer() {
+                    @Override
+                    public float score(float freq, long norm) {
+                        if (norm == 3L) {
+                            throw new IllegalStateException("later scoring failure");
+                        }
+                        return freq - 5;
+                    }
+                };
+            }
+        };
+        SimScorer scorer = new NonNegativeScoresSimilarity(similarity).scorer(1f, null);
+        IllegalArgumentException expected = expectThrows(IllegalArgumentException.class, () -> scorer.score(2f, 2L));
+        long[] norms = { 1L, 2L, 3L };
+        for (boolean inPlace : new boolean[] { false, true }) {
+            float[] freqs = { 7f, 6f, 2f };
+            float[] scores = inPlace ? freqs : new float[freqs.length];
+            scorer.asBulkSimScorer().score(2, freqs, norms, scores);
+            assertEquals(2f, scores[0], 0f);
+            assertEquals(1f, scores[1], 0f);
+
+            // The negative score must be reported with the original frequency, before the later exception.
+            for (int size : new int[] { 2, 3 }) {
+                float[] inputs = { 7f, 2f, 1f };
+                IllegalArgumentException actual = expectThrows(
+                    IllegalArgumentException.class,
+                    () -> scorer.asBulkSimScorer().score(size, inputs, norms, inPlace ? inputs : scores)
+                );
+                assertEquals(expected.getMessage(), actual.getMessage());
+            }
+        }
+    }
 }
